@@ -5,6 +5,7 @@ import dotenv
 dotenv.load_dotenv()
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -36,7 +37,7 @@ parser.add_argument(
 parser.add_argument(
     "--delete",
     action="store_true",
-    help="Also delete files (within src-prefix) no longer present in Adobe",
+    help="Also delete files (within src-prefix) no longer present in Adobe. TODO implement this",
 )
 args = parser.parse_args()
 
@@ -88,10 +89,13 @@ ADOBE_CACHE = ".adobe-cache.json"
 try:
     with open(dest_dir / ADOBE_CACHE) as f:
         cache = json.load(f)
+    if cache["version"] != 2:
+        raise FileNotFoundError
 except FileNotFoundError:
     cache = {
-        "version": 1,
+        "version": 2,
         "etags": {},
+        "hashes": {},
     }
 
 
@@ -105,49 +109,89 @@ def sync_directory(relpath: Path):
             pass
     (dest_dir / relpath).mkdir(parents=True, exist_ok=True)
     print(f"{displaypath} LIST DIRECTORY")
-    resp = gql_client.execute(
+    initial_resp = gql_client.execute(
         GQLQueries.getAssetByPath,
         variable_values={
             "assetPath": str(Path("/") / relpath),
         },
-    )
-    children = resp["resolveUserHome"]["assetByRelativePath"]["list1"]["edges"]
-    for child in children:
-        subpath = relpath / child["node"]["repo_name"]
-        match child["node"]["repo_assetClass"]:
-            case "DIRECTORY":
-                sync_directory(subpath)
-            case "FILE":
-                asset_id = child["node"]["repo_assetId"]
-                cur_etag = child["node"]["primary_etag"]
-                last_etag = cache["etags"].get(asset_id)
-                if cur_etag == last_etag:
-                    print(f"/{subpath} UNCHANGED FILE")
-                    continue
-                if (
-                    not (dest_dir / subpath).is_file()
-                    or (dest_dir / subpath).is_symlink()
-                ):
-                    try:
-                        shutil.rmtree(dest_dir / subpath)
-                        print(f"/{subpath} REMOVE CONFLICTING")
-                    except FileNotFoundError:
-                        pass
-                if (dest_dir / subpath).is_file():
-                    print(f"/{subpath} CHANGED FILE")
-                else:
-                    print(f"/{subpath} NEW FILE")
-                with open(dest_dir / subpath, "wb") as f:
-                    with requests.get(
-                        child["node"]["primaryLink"]["href"],
-                        headers=headers,
-                        stream=True,
-                    ) as conn:
-                        for chunk in conn.iter_content(chunk_size=1024**2):
-                            f.write(chunk)
-                cache["etags"][asset_id] = cur_etag
-            case asset_class:
-                raise RuntimeError(f"Unexpected asset class {asset_class}")
+    )["resolveUserHome"]["assetByRelativePath"]
+    children = initial_resp["list1"]
+    has_next_page = children["pageInfo"]["hasNextPage"]
+    pagination_cursor = {}
+    page_num = 1
+    while True:
+        if has_next_page:
+            print(f"{displaypath} LIST DIRECTORY (PAGE {page_num})")
+            children = gql_client.execute(
+                GQLQueries.getChildren,
+                variable_values={
+                    "assetId": initial_resp["repo_assetId"],
+                    "first": 100,
+                    "filter": {
+                        "dc_format": None,
+                    },
+                    "orderBy": {
+                        "direction": "DESCENDING",
+                        "field": "MODIFY_DATE",
+                    },
+                    "storageRegion": initial_resp["storage_region"],
+                    **pagination_cursor,
+                },
+            )["resolveAssetById"]["childrenConnection"]
+            has_next_page = children["pageInfo"]["hasNextPage"]
+            pagination_cursor = {"after": children["pageInfo"]["endCursor"]}
+            page_num += 1
+        for child in children["edges"]:
+            subpath = relpath / child["node"]["repo_name"]
+            match child["node"]["repo_assetClass"]:
+                case "DIRECTORY":
+                    sync_directory(subpath)
+                case "FILE":
+                    asset_id = child["node"]["repo_assetId"]
+                    cur_etag = child["node"]["primary_etag"]
+                    last_etag = cache["etags"].get(asset_id)
+                    if (
+                        not (dest_dir / subpath).is_file()
+                        or (dest_dir / subpath).is_symlink()
+                    ):
+                        try:
+                            shutil.rmtree(dest_dir / subpath)
+                            print(f"/{subpath} REMOVE CONFLICTING")
+                        except FileNotFoundError:
+                            pass
+                    if cur_etag == last_etag:
+                        cur_hash = hashlib.sha1(usedforsecurity=False)
+                        try:
+                            with open(dest_dir / subpath, "rb") as f:
+                                while chunk := f.read(1024**2):
+                                    cur_hash.update(chunk)
+                        except FileNotFoundError:
+                            pass
+                        if cur_hash.hexdigest() == cache["hashes"].get(asset_id):
+                            print(f"/{subpath} UNCHANGED FILE")
+                            continue
+                        # No match? User changed the file locally
+                        # since last download, revert it
+                    if (dest_dir / subpath).is_file():
+                        print(f"/{subpath} CHANGED FILE")
+                    else:
+                        print(f"/{subpath} NEW FILE")
+                    new_hash = hashlib.sha1(usedforsecurity=False)
+                    with open(dest_dir / subpath, "wb") as f:
+                        with requests.get(
+                            child["node"]["primaryLink"]["href"],
+                            headers=headers,
+                            stream=True,
+                        ) as conn:
+                            for chunk in conn.iter_content(chunk_size=1024**2):
+                                f.write(chunk)
+                                new_hash.update(chunk)
+                    cache["etags"][asset_id] = cur_etag
+                    cache["hashes"][asset_id] = new_hash.hexdigest()
+                case asset_class:
+                    raise RuntimeError(f"Unexpected asset class {asset_class}")
+        if not has_next_page:
+            break
 
 
 try:
