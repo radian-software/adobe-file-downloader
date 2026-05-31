@@ -42,8 +42,6 @@ args = parser.parse_args()
 
 monkeypatch_browser_cookie3()
 
-api_token = os.environ["API_TOKEN"]
-cookies = browser_cookie3.firefox()
 src_prefix = cast(Path, args.src_prefix)
 dest_dir = cast(Path, args.dest_dir).resolve()
 should_delete = cast(bool, args.delete)
@@ -54,6 +52,26 @@ if {".", ".."} & set(src_prefix.parts):
 if src_prefix.is_absolute():
     src_prefix = src_prefix.relative_to("/")
 
+
+def get_api_token() -> str:
+    cookies = browser_cookie3.firefox()
+    resp = requests.post(
+        "https://adobeid-na1.services.adobe.com/ims/check/v6/token",
+        data={
+            "client_id": "CCHomeWeb1",
+            "scope": "AdobeID,openid,gnav,read_organizations,creative_sdk,additional_info.optionalAgreements,additional_info.screen_name,additional_info.roles,additional_info.projectedProductContext,additional_info.ownerOrg,tk_platform,piip_read,tk_platform_sync,af_byof,firefly_api,pps.read,ab.manage,uds_read,indesign_services,account_cluster.read,accounts.read,profile",
+        },
+        cookies=cookies,
+        headers={
+            "origin": "https://www.adobe.com",
+            "referer": "https://www.adobe.com/",
+        },
+    )
+    resp.raise_for_status()
+    return resp.json()["access_token"]
+
+
+api_token = get_api_token()
 headers = {
     "authorization": f"Bearer {api_token}",
     "x-api-key": "CCHomeWeb1",
@@ -78,14 +96,15 @@ except FileNotFoundError:
 
 
 def sync_directory(relpath: Path):
+    displaypath = f"/{relpath}/" if relpath != Path(".") else "/"
     if not (dest_dir / relpath).is_dir() or (dest_dir / relpath).is_symlink():
         try:
             shutil.rmtree(dest_dir / relpath)
-            print(f"/{relpath} REMOVE CONFLICTING")
+            print(f"{displaypath} REMOVE CONFLICTING")
         except FileNotFoundError:
             pass
     (dest_dir / relpath).mkdir(parents=True, exist_ok=True)
-    print(f"/{relpath}/ LIST DIRECTORY")
+    print(f"{displaypath} LIST DIRECTORY")
     resp = gql_client.execute(
         GQLQueries.getAssetByPath,
         variable_values={
